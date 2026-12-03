@@ -1,30 +1,3 @@
-SPAN {
-font-family: "Consolas";
-font-size: 10pt;
-color: #000000;
-background: #FFFFFF;
-}
-.L0S31 {
-font-style: italic;
-color: #808080;
-}
-.L0S32 {
-color: #3399FF;
-}
-.L0S33 {
-color: #4DA619;
-}
-.L0S52 {
-font-weight: bold;
-color: #0000FF;
-}
-.L0S55 {
-color: #800080;
-}
-.L0S70 {
-color: #808080;
-}
-
 *&---------------------------------------------------------------------*
 *& ZBP_PARALL_INCL - Esecuzione parallela a chunk
 *&
@@ -102,15 +75,16 @@ FORM schedule_job_template USING    xt_master_data TYPE STANDARD TABLE
                                     xv_form        TYPE char30
                            CHANGING yt_result      TYPE STANDARD TABLE.
 
-  DATA: lr_chunk TYPE REF TO data,
-        ls_indx  TYPE indx,
-        lv_key   TYPE indx_srtfd,
-        lv_cnt   TYPE i,
-        lv_from  TYPE i VALUE 1,
-        lv_to    TYPE i,
-        lv_total TYPE i,
-        lv_task  TYPE c LENGTH 32,
-        lv_ok    TYPE abap_bool.
+  DATA: lr_chunk  TYPE REF TO data,
+        ls_indx   TYPE indx,
+        lv_key    TYPE indx_srtfd,
+        lv_cnt    TYPE i,
+        lv_from   TYPE i VALUE 1,
+        lv_to     TYPE i,
+        lv_total  TYPE i,
+        lv_task   TYPE c LENGTH 32,
+        lv_ok     TYPE abap_bool,
+        lv_chunks TYPE i.
 
   FIELD-SYMBOLS <lt_chunk> TYPE STANDARD TABLE.
 
@@ -122,7 +96,8 @@ FORM schedule_job_template USING    xt_master_data TYPE STANDARD TABLE
   CREATE DATA lr_chunk LIKE xt_master_data.
   ASSIGN lr_chunk->* TO <lt_chunk>.
 
-  lv_total = lines( xt_master_data ).
+  lv_total  = lines( xt_master_data ).
+  lv_chunks = ( lv_total + p_recjob - 1 ) DIV p_recjob.
 
 
   DATA lt_params TYPE STANDARD TABLE OF rsparams.
@@ -162,7 +137,7 @@ FORM schedule_job_template USING    xt_master_data TYPE STANDARD TABLE
 
     " Aspetta che si liberi uno slot (max p_njob task attivi)
     DO.
-      WAIT FOR ASYNCHRONOUS TASKS UNTIL gv_active_tasks < p_njob UP TO 60 SECONDS.
+      WAIT FOR ASYNCHRONOUS TASKS UNTIL gv_active_tasks < p_njob UP TO 10 SECONDS.
       IF gv_active_tasks < p_njob.
         EXIT.
       ENDIF.
@@ -207,14 +182,49 @@ FORM schedule_job_template USING    xt_master_data TYPE STANDARD TABLE
       DELETE FROM DATABASE indx(zi) ID lv_key.
     ENDIF.
 
+    
+    PERFORM zbp_show_progress USING lv_chunks lv_cnt.
+
     lv_from = lv_to + 1.
   ENDWHILE.
 
-  " Aspetta i task ancora in corso; i callback girano durante il WAIT
-  WAIT FOR ASYNCHRONOUS TASKS UNTIL gv_active_tasks = 0 UP TO 300 SECONDS.
+  " Attesa finale: nessun tetto, esce solo quando tutti i task sono terminati
+  DO.
+    WAIT FOR ASYNCHRONOUS TASKS UNTIL gv_active_tasks = 0 UP TO 10 SECONDS.
+    PERFORM zbp_show_progress USING lv_chunks lv_cnt.
+    IF gv_active_tasks = 0.
+      EXIT.
+    ENDIF.
+  ENDDO.
   CALL FUNCTION 'DB_COMMIT'.
 ENDFORM.
+*&---------------------------------------------------------------------*
+*& Avanzamento nella status bar: chunk lanciati, terminati, in corso.
+*&---------------------------------------------------------------------*
+FORM zbp_show_progress USING xv_total    TYPE i
+                             xv_launched TYPE i.
 
+  DATA: lv_done TYPE i,
+        lv_pct  TYPE i,
+        lv_text TYPE c LENGTH 70.
+
+  IF xv_total = 0.
+    RETURN.
+  ENDIF.
+
+  LOOP AT gt_task_reg TRANSPORTING NO FIELDS WHERE status <> 'L'.
+    lv_done = lv_done + 1.
+  ENDLOOP.
+
+  lv_pct  = lv_done * 100 DIV xv_total.
+  lv_text = |Chunk { xv_launched }/{ xv_total } lanciati, { lv_done } terminati, { gv_active_tasks } in corso|.
+
+  CALL FUNCTION 'SAPGUI_PROGRESS_INDICATOR'
+    EXPORTING
+      percentage = lv_pct
+      text       = lv_text.
+
+ENDFORM.
 *&---------------------------------------------------------------------*
 *& Callback di fine task. Gira nella sessione del report, non nel task.
 *& Legge il risultato dal cluster, lo accoda in yt_result, aggiorna lo
